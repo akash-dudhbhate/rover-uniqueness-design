@@ -5,9 +5,11 @@
 **The availability check is advisory and fast (Bloom filter); the claim is atomic and is the source of truth (unique constraint).** A Bloom false positive costs one extra lookup, never a wrong answer; a race is settled per key on its shard, so exactly one claim wins.
 
 > **Proof, one command:** `cd prototype && python3 -m unittest test_uniqueness test_security_adversarial test_option1_fuzz_10k`
-> → **10,560 tests pass** (60 hand-written invariant/adversarial +
+> → **10,606 tests pass** (106 hand-written invariant/adversarial +
 > 10,500 seeded generated property/fuzz cases, stdlib only).
-> Benchmark: `python3 benchmark_uniqueness.py`
+> Benchmark: `python3 benchmark_uniqueness.py` · Attack scenarios:
+> `python3 attack_scenarios.py` (1,511 distinct scenarios, counted
+> separately from tests) · Testing matrix: [`TESTING.md`](TESTING.md)
 
 By Akash Dudhbhate. This is Option 1 of the Rover system-design
 challenge, built completely as supporting work. The main submission
@@ -30,6 +32,12 @@ One design per repository, not all in one.
 - `prototype/test_option1_fuzz_10k.py` — 10,000+ generated
   property/fuzz tests, seeded and deterministic.
 - `prototype/benchmark_uniqueness.py` — benchmark.
+- `prototype/benchmark_db_speed.py` — local SQLite DB-speed +
+  store-latency harness (local model, not production proof).
+- `prototype/attack_scenarios.py` — 1,511 distinct attack
+  scenarios (families x dimensions), executed against invariants.
+- `TESTING.md` — company-style testing coverage matrix with
+  honest done / not-applicable / not-proven status per type.
 - `docs/` — documentation index, branching, project board, roadmap.
 
 ## Project

@@ -1,202 +1,298 @@
 # 10 Billion Accounts — Username/Email Uniqueness
 
 **Author:** Akash Dudhbhate
-**Challenge:** Rover system-design challenge, option 1 (complete design)
-**Companion:** `prototype/uniqueness.py` + `prototype/test_uniqueness.py`
-(17 tests) + `prototype/benchmark_uniqueness.py`
+**Challenge:** Rover system-design challenge, option 1
+**Companion:** `prototype/uniqueness.py` + tests + benchmark (stdlib only)
+
+> **Proof, one command:**
+> `cd prototype && python3 -m unittest test_uniqueness test_security_adversarial test_option1_fuzz_10k`
+> → **10,606 tests pass** (106 hand-written invariant/adversarial +
+> 10,500 seeded generated property/fuzz tests).
 
 ## Summary
 
 Answer "is this username/email taken?" in milliseconds for 10 billion
 accounts, and guarantee two people can never claim the same identity —
-even racing at the same instant. The core split: **the availability
-check is advisory and fast (Bloom filter); the claim is atomic and is
-the source of truth (unique constraint).** A Bloom false positive
-costs one extra lookup, never a wrong answer; a race is settled by
-serialising claims per key on its shard, so exactly one claim wins.
+even racing at the same instant. The split: **the availability check is
+advisory and fast (Bloom filter); the claim is atomic and is the source
+of truth (unique constraint).** A Bloom false positive costs one extra
+lookup, never a wrong answer; a race is settled by serialising claims
+per key on its shard, so exactly one claim wins.
 
 ## 1. Requirements and assumptions
 
-- 10B existing accounts; check latency in milliseconds (p99 target
-  < 10 ms for the check, dominated by one network hop).
-- No race: concurrent claims of the same normalised identity → exactly
-  one success.
-- No OOM: the working set must not require holding 10B keys in RAM as
-  a naive hash set.
-- Normalisation is part of correctness: `Akash`, ` AKASH ` and
-  full-width `ＡＫＡＳＨ` are one identity.
-- Email existence must not leak (privacy/enumeration, §6).
-
-Assumptions: usernames follow a stated policy (3–30 chars,
-`[a-z0-9_.-]` after normalisation); emails are verified by a
-confirmation link before the account is fully active; ordering across
-different keys is irrelevant.
+- 10B existing accounts; check p99 < 10 ms, dominated by one network hop.
+- Concurrent claims of the same normalised identity → exactly one success.
+- No holding 10B exact keys in RAM.
+- Normalisation is correctness: `Akash`, ` AKASH `, full-width `ＡＫＡＳＨ`
+  are one identity.
+- Email existence must not leak (enumeration, §6).
+- Assumptions: username policy 3–30 chars `[a-z0-9_.-]` after
+  normalisation (starts/ends alphanumeric, single separators only);
+  emails verified by confirmation link; cross-key ordering irrelevant;
+  owner ids come from authenticated upstream auth.
 
 ## 2. Back-of-envelope math
 
 | Quantity | Value |
 |---|---|
 | Accounts | 10,000,000,000 |
-| Bloom filter @ 1% FP | m = −n·ln p/(ln 2)² ≈ 95.9 Gbit ≈ **12 GB**, k ≈ 7 |
-| Bloom filter @ 0.1% FP | ≈ 18 GB, k ≈ 10 |
+| Bloom @ 1% FP | m = −n·ln p/(ln 2)² ≈ 95.9 Gbit ≈ **12 GB**, k ≈ 7 |
+| Bloom @ 0.1% FP | ≈ 18 GB, k ≈ 10 |
 | Naive exact hash set in RAM | 10B × ~50–100 B/key ≈ **500 GB–1 TB** — rejected |
 | Shards (example) | 1,024 → ~9.8M accounts/shard |
-| Bloom per shard @ 1% FP | ~12 MB — fits RAM trivially, per node |
-| Exact store per shard | ~9.8M rows on SSD (RocksDB/Postgres), unique index |
-| Check, name free (common at signup) | Bloom negative → **zero exact lookups** |
+| Bloom per shard @ 1% FP | ~12 MB RAM |
+| Check, name free | Bloom negative → **zero exact lookups** |
 | Check, name taken / FP | 1 exact lookup on 1 shard |
-
-Takeaway: memory is solved by the Bloom tier (12 GB total, sharded);
-correctness is solved by the atomic claim; latency is solved by
-routing each key to exactly one shard (consistent hashing of the
-normalised key), so there is no scatter-gather and no cross-shard
-coordination on the hot path.
 
 ## 3. Design
 
 ```
-Signup UI ── check(username) ──► API ── normalise ──► shard = hash(key)
-                                                        │
-                                    Bloom (RAM): absent ┤→ available (fast)
-                                                 maybe  ┤→ exact store lookup
-Signup submit ── claim(username, owner) ──► same shard:
-                                    atomic insert-if-absent (UNIQUE index)
-                                    → won: create account
-                                    → lost: "just taken, pick another"
+Signup UI ── check ──► API ── normalise ──► ring = consistent_hash(key)
+                                                │
+                                    Bloom (RAM): absent ┤→ available
+                                                 maybe  ┤→ exact lookup
+Signup submit ── claim ──► same shard: atomic insert-if-absent
+                                    (UNIQUE index) → won / "just taken"
 ```
 
-- **Normalise first, always:** NFKC unicode normalisation → trim →
+- **Normalise first, always:** bounded-length pre-check → NFKC → trim →
   casefold → policy validation. Emails additionally IDNA-encode the
-  domain (unicode and punycode forms collide). Dots/plus-tags in the
-  local part are *not* stripped — that is Gmail-specific policy;
-  stripping globally would merge distinct mailboxes elsewhere.
-  Documented trade-off, tested.
-- **Namespaces:** keys are `u:<username>` / `e:<email>`, so a username
-  and an email can never collide with each other.
-- **Reserved names** (`admin`, `support`, …) are rejected before any
-  store access.
-- **Advisory check vs. atomic claim:** the check can race (two users
-  both see "available"); that is fine because the claim re-checks
-  atomically. Correctness never depends on the check.
-- **Reservation with TTL:** during a multi-step signup, reserve the
-  name for ~15 min under a token; confirm converts it to a claim,
-  expiry/release frees it. Prevents both mid-signup sniping and
-  indefinite squatting.
+  domain so unicode/punycode forms collide, *including punycode TLDs*
+  (`xn--p1ai`), which a naive `tld.isalpha()` check wrongly rejects.
+  Dots/plus-tags are not stripped (Gmail-specific; stripping globally
+  merges distinct mailboxes elsewhere) — documented, tested.
+- **Namespaces:** `u:<username>` / `e:<email>` keys never collide.
+- **Reserved names:** exact list plus impersonation variants
+  (`a.d.m.i.n`, `adm1n`, `admin-team`, `support123`,
+  `m.o.d.e.r.a.t.o.r`, `supp0rt123`, `sign-up`) via a
+  separator skeleton against every reserved word plus an
+  obfuscated (separator/leet) prefix rule for strong names, so
+  legitimate `user-5`, `team-1`, `badminton`, `roverfan` stay
+  claimable. Boundary-delimited segments anywhere (`team-admin`),
+  role plurals (`admins`), fused compounds with a reserved word or
+  qualifier (`adminteam`, `realadmin`, `adminhelp`, `getrover`),
+  official-channel variants (`help-team`, `verified123`, `c0ntact`,
+  `login123`, `account-team`) and confusable folds (`admmin`,
+  `adrnin`, `a6use`, `admln`, `ovvner`, `adnnin`, `aclmin`) are
+  blocked. Compounds are also matched as a separator segment or
+  with affix digits (`x-adminteam`, `adminteam123`), with ambiguous
+  leet readings (`2upportteam`, `he7pdeskteam`, `billin6team`), and
+  as multi-word fusions decomposed against the reserved/qualifier
+  vocabulary (`adminteamhelp`, `customersupport`, `contactus`);
+  length-aware skeleton matching keeps generic collisions (`bing`,
+  `modes`, `supportive`) claimable. Repeated-letter runs of any
+  length (`aaaadmin`, `suppportlive`), digit-insertion splits
+  (`a1dmin`), adjacent-transposition typosquats (`amdin`,
+  `supprot`), one-letter deletions of long strong words
+  (`supprt`, `offical`), `sysop`/`ithelpdesk`/`noreplies`, role
+  plurals (`sysadmins`, `superusers`), `super-` compounds
+  (`superadmin`), hub/zone/central/world compounds (`adminhub`)
+  and mention/system identities with affixes (`everyone123`)
+  are also blocked, as are the sibling official-channel families
+  `donotreply`/`mailerdaemon`/`hostmaster`, `signin`/`signout`/
+  `logout`, `password`(+reset), `verify`, `moderation`, `auth`,
+  `ithelp`, trust-and-safety names, compounds with
+  master/head/lead/network/database/forum/group/channel/
+  community/platform/product qualifiers (`masteradmin`,
+  `networkadmin`), and role z-plurals (`adminz`, `supportz`) --
+  while generic name-plus-number forms (`user07`) stay claimable. The accepted cost is that a
+  few legitimate compounds (`apiteam`, `myrover`, `rovertech`) are
+  also refused.
+- **Advisory check vs atomic claim:** both users may see "available";
+  the claim re-checks atomically. Correctness never depends on the check.
+- **Idempotent claim/confirm:** the same authenticated owner retrying
+  after a timeout gets `True` ("I won"), distinct from losing.
+- **Reservation with TTL:** hold ~15 min under a token during signup.
+  Tokens are stored only as HMACs under a per-store secret,
+  compared in constant time,
+  minimum length enforced, TTL capped, per-shard reservation count
+  capped (flood/Bloom-poisoning bound). A plain claim cannot bypass a
+  hold by guessing the owner id — the token must be presented, an
+  idempotent confirm retry must re-present the converting token,
+  and refreshing a hold cannot extend its total life past the TTL
+  cap (no refresh-forever squatting).
+- **Deletion cooldown:** releasing a claim tombstones the name
+  (default 30 days) so an impersonator cannot instantly re-register
+  it; the original owner may reclaim during cooldown.
 
-### Why exactly one claim wins (race argument)
+### Why exactly one claim wins
 
-All claims for a key route to the same shard (deterministic hash of
-the normalised key). On that shard, claim is an atomic
-insert-if-absent — `INSERT ... ON CONFLICT DO NOTHING` against a
-UNIQUE index, a conditional write in a KV store, or `SET NX` in Redis.
-Atomic insert-if-absent serialises concurrent attempts on that key:
-the first commits, the rest observe the conflict and fail. No
-distributed lock, no two-phase commit — the unique constraint *is*
-the lock, scoped to one key. The prototype models this serialisation
-with a per-shard lock and tests 100 threads racing one name:
-exactly 1 winner, every run.
+All claims for a key route to the same shard (deterministic hash of the
+normalised key). There, claim is atomic insert-if-absent —
+`INSERT ... ON CONFLICT DO NOTHING`, a conditional KV write, or
+`SET NX`. The first commits; the rest observe the conflict. No
+distributed lock, no 2PC — the unique constraint *is* the lock, scoped
+to one key. The prototype models this with a per-shard lock and tests
+100 threads racing one name: exactly 1 winner.
 
 ### Bloom tier correctness
 
-- No false negatives: a claimed key was added to the Bloom filter, so
-  a check for a taken name always says "maybe" → exact lookup → taken.
-  It can never wrongly say "available" for a claimed name *through the
-  check path* — and even if it did (e.g. Bloom rebuild lag, §5), the
-  atomic claim still rejects the duplicate. Defence in depth.
-- False positives (~1% of free-name checks) fall through to the exact
-  store, which correctly answers "free". Cost: one lookup. Never a
-  wrong answer, never a lost signup.
-- Deletions (account deletion, released reservation) cannot remove
-  Bloom bits; the stale "maybe" just costs exact lookups until the
-  filter is rebuilt. A counting/Cuckoo filter is the alternative if
-  deletions are frequent; rebuilds are simpler and sufficient here.
+- No false negatives: claimed ⇒ added to Bloom ⇒ check says "maybe" ⇒
+  exact lookup ⇒ taken. Even if Bloom state were lost/rebuilt lagging,
+  the atomic claim still rejects duplicates. Defence in depth.
+- False positives (~1% of free checks) fall through to exact store:
+  one lookup, never a wrong answer, never a lost signup.
+- Deletions cannot clear Bloom bits; stale "maybe" costs exact lookups
+  until rebuild. Saturation is detectable (`is_saturated`,
+  `estimated_fp_rate`) and `rebuild_blooms()` rebuilds from exact +
+  live reservations + tombstones, shard by shard.
+- Bloom poisoning (filling the filter to raise FP rate) is bounded by
+  reservation caps + rate limits (§6) and only ever costs lookups.
 
 ## 4. Complexity (DSA)
 
-- Check: **O(k)** Bloom probes, k ≈ 7, all in RAM; expected exact
-  lookups ≈ FP rate (1%) for free names, 1 for taken names.
-- Claim: O(k) + one atomic insert on one shard. **O(1)** expected.
-- Routing: O(1) hash. Memory: ~1.2 bytes/account in the Bloom tier
-  vs. 50–100 bytes exact — the tier split is the whole design.
-- Double hashing (Kirsch–Mitzenmacher) derives k positions from one
-  SHA-256: `h_i = h1 + i·h2 mod m` (shared with Option 2's prototype).
+| Operation | Cost |
+|---|---|
+| Route to shard | O(log V) ring binary search, V = shards × vnodes |
+| Check (free) | O(k) Bloom probes, k ≈ 7, RAM only, 0 exact lookups |
+| Check (taken/FP) | O(k) + 1 exact lookup |
+| Claim / reserve / confirm | O(k) + 1 atomic insert on 1 shard, O(1) expected |
+| Grow shards N → N+1 | ~1/(N+1) of keys move (consistent hashing) |
+| Bloom memory | ~1.2 bytes/account @ 1% FP vs 50–100 B exact |
+
+Implementation choices: power-of-two Bloom bit array (mask, not
+modulo); double hashing (Kirsch–Mitzenmacher) with odd stride from one
+keyed BLAKE2b digest; early-exit Bloom probes; per-shard counters (no
+global stats lock on the hot path); compiled reserved-prefix regex and
+a length guard so skeleton folding is skipped for long names.
+
+**Keyed hashing:** routing/Bloom hashes accept a shared secret
+`routing_key`. Without it, an attacker can precompute usernames that
+all land on one shard (hot-shard DoS) or that poison one Bloom filter.
+With it, placement is unpredictable to outsiders; all replicas must
+share the key, and rotation = rebuild + re-route (planned maintenance).
 
 ## 5. Failure modes
 
 | Failure | Behaviour |
 |---|---|
-| Two claims race | Exactly one wins (atomic insert, §3); loser gets a clean "taken" and suggestions. |
-| Bloom node / shard replica down | Route to replica; Bloom is rebuildable state — rebuild by scanning the shard's exact store (snapshot + replay of new claims). During rebuild, checks fall back to exact lookups: slower, still correct. |
-| Crash between exact claim and Bloom add | Check may briefly say "available" for a taken name (advisory only); claim path still rejects duplicates; reconciliation scan re-adds missing keys to Bloom. Correctness never depended on Bloom. |
-| Hot shard (viral name, botnet checking one name) | Per-IP/per-session rate limits on check (Option 3 machinery); Bloom-negative answers are RAM-only and cheap; claim contention is per-key, not global. |
-| Shard full / growth past 10B | Add shards, rehash ranges (consistent hashing moves ~1/N of keys); Bloom sized with headroom, FP rate degrades gracefully, exact store unaffected. |
-| Reservation squatting | TTL expiry frees names; per-session reservation caps; confirm requires completing signup. |
-| Unicode confusables (homoglyphs) | NFKC + casefold + restricted charset for usernames; display-name impersonation is a separate moderation problem, stated honestly. |
+| Two claims race | Exactly one wins; loser gets clean "taken" + suggestions. |
+| Bloom node/replica down | Route to replica; Bloom is rebuildable from exact store (snapshot + replay). During rebuild, checks fall back to exact lookups: slower, still correct. |
+| Crash between exact claim and Bloom add | Check may briefly say "available" (advisory); claim still rejects duplicates; reconciliation re-adds missing keys. |
+| Hot shard / botnet on one name | Per-IP/session rate limits + CAPTCHA thresholds; Bloom-negative answers are RAM-cheap; claim contention is per-key. Keyed hashing stops precomputed shard targeting. |
+| Growth past 10B | Add shards; consistent hashing moves ~1/N keys; Bloom FP degrades gracefully; exact store unaffected. |
+| Reservation squatting/flood | TTL expiry, per-shard caps, per-session caps upstream, confirm requires completing signup. |
+| Unicode confusables | NFKC + casefold + restricted username charset (Cyrillic homoglyphs rejected); display-name impersonation is a separate moderation problem. |
+| Deleted-name impersonation | Cooldown tombstone blocks other owners. |
 
 ## 6. Security and privacy
 
-- **Enumeration:** an availability endpoint inherently reveals whether
-  a *username* exists (acceptable — usernames are public). For
-  *email*, never confirm existence: signup responds generically
-  ("if this email can be registered, we've sent a link") and the
-  verification email settles it privately.
-- **Rate-limit the check endpoint** (per IP/session, Option 3) and
-  require CAPTCHA after thresholds — bulk harvesting of taken/free
-  names is the abuse case.
-- Timing: Bloom-negative vs. exact-lookup paths have different
-  latency; for email, pad/branch to a uniform response path so timing
-  doesn't leak existence. For usernames this doesn't matter.
-- Normalisation before storage prevents duplicate identities via
-  case/unicode tricks; reserved-name list prevents impersonation of
-  system roles.
+- **Enumeration:** usernames are public; email existence is never
+  confirmed. `public_check()` returns `"generic"` for any well-formed
+  email (taken or free) and only reveals format validity; the
+  verification email settles registration privately. The internal
+  `check_available()` must not be exposed for email.
+- **Rate-limit** the check/reserve endpoints per IP/session (Option 3
+  machinery), CAPTCHA after thresholds — bulk harvesting and
+  reservation floods are the abuse cases. (Upstream of this prototype.)
+- **Timing:** `public_check` for email does no store lookup at all, so
+  taken/free timing does not differ by existence. Username timing
+  (Bloom-negative vs exact) leaks nothing beyond the public answer.
+- **Bounded inputs:** length caps before normalisation, bounded
+  owner/token/shard/capacity parameters, non-finite TTL/clock
+  rejection — adversarial input is rejected cheaply, never crashes.
+  Total eager allocation is also bounded (shards × Bloom bits and
+  ring points), so individually-valid parameters cannot combine
+  into a multi-hundred-GB allocation in one process; total
+  reservation and tombstone capacity are bounded the same way.
+  Canonical email length is re-checked after IDNA encoding, since
+  punycode expansion can push a short unicode domain past 254
+  chars, and IDNA rules are checked on the decoded label too (no
+  separator hidden in a punycode label, no one-char/digit IDN TLD,
+  and the decoded label must re-encode to itself through the
+  NFKC/casefold/IDNA pipeline, so punycode cannot preserve a
+  character the unicode spelling folds to a different domain).
+  Expiry purge is heap-driven, so reserve-at-cap attempts cannot
+  force a full-population scan under the shard lock.
+  A positive TTL/cooldown too small to move the float clock holds
+  for one tick rather than expiring instantly, and a failing clock
+  fails a release without mutating the claim or hold.
+- **No input echo** in error messages (log injection / PII hygiene);
+  reservation tokens hashed at rest, constant-time compared.
+- **Owner trust boundary:** `owner` must be an authenticated principal
+  id. Idempotent-claim and cooldown-reclaim semantics rely on it;
+  exposing claim with a caller-chosen owner would be account takeover
+  by design, in any implementation.
 
 ## 7. Testing and measured results
 
-Prototype: `prototype/uniqueness.py`, 17 unit tests, all passing:
+10,606 tests, stdlib only, seeded and deterministic:
 
-- Normalisation: case/space/full-width unicode collide; invalid
-  usernames rejected; email IDNA forms collide; dots *not* stripped
-  (documented policy).
-- Store: check→claim→taken; case variants collide; username/email
-  namespaces separate; reserved names rejected.
-- Bloom: 100 free-name checks = 100 Bloom negatives, **0 exact
-  lookups**; with a deliberately tiny Bloom (forced false positives)
-  answers stay correct via exact confirmation.
-- Concurrency: **100 threads claim one name → exactly 1 winner**;
-  200 threads claim distinct names → all win.
-- Reservations: blocks others, wrong token cannot confirm, TTL
-  expiry frees the name, release frees it immediately.
+- 106 hand-written: normalisation collisions/rejections, IDNA +
+  punycode-TLD regression, reserved variants vs legitimate names,
+  Bloom FP rate + saturation, tiny-Bloom correctness, privacy of
+  `public_check`, reservation lifecycle/token rules, cooldown
+  tombstones, ring distribution, keyed routing, rebuild, 100-thread
+  single-winner and 200-thread distinct-name races, hostile input
+  (oversized, control/zero-width, homoglyph, injection shapes,
+  non-string types), reservation flood cap, Bloom poisoning,
+  concurrent reserve/confirm races.
+- 10,500 generated: 2,000 normalisation variants, 3,000 model-based
+  random operation sequences vs a reference dict, 2,000 Bloom
+  properties, 1,500 email canonicalisation, 1,000 reservation
+  lifecycles, 1,000 adversarial-input robustness cases.
 
-Measured (`benchmark_uniqueness.py`, single process, this machine):
-200,000 claims in ~1.96 s (~102k claims/s); 200,000 mixed checks
-(half taken, half free) in ~1.63 s (~123k checks/s) with exactly the
-100,000 free names answered by Bloom negative and 100,000 exact
-lookups for taken names. Honest scope: Python single-process numbers
-prove O(k) logic and the lookup-avoidance property; production latency
-is one RAM probe or one shard lookup plus a network hop, and
-throughput scales by adding shards (keys are independent).
+Benchmark (`benchmark_uniqueness.py`, single process, this machine;
+numbers vary with load): 100,000 claims and 200,000 mixed checks in a
+few seconds, with 99,999 of 100,000 free-name checks answered by Bloom
+negative (1 false positive → exact lookup, correct answer) and all
+taken-name checks confirmed exactly. Honest scope: this proves the
+O(k) logic and lookup-avoidance property, not production capacity.
+
+Separately from the test count, `prototype/attack_scenarios.py`
+executes 1,511 distinct attack scenarios (families x dimensions:
+reserved impersonation, generic-claimable, state machine, numeric
+bounds, email canonical/invalid, type confusion, clock failure,
+concurrency, replay, capacity, Bloom, privacy, boundaries,
+routing, unicode-confusable, email-invisible, expiry-boundary), each checking an invariant; 0 violations at last run.
+`TESTING.md` is the full testing matrix (done / not applicable /
+not proven per type, with commands and measured results,
+including the local SQLite DB-speed harness -- a local model,
+not production proof).
 
 Production testing beyond the prototype: race test against the real
-unique index under load; Bloom rebuild drill; shard failover;
-enumeration rate-limit test; normalisation fuzzing (unicode corpus).
+unique index under load, Bloom rebuild drill, shard failover,
+enumeration rate-limit test, UTS-46 normalisation corpus.
 
-### Proven patterns (not invented here)
-- Bloom filter fast path + exact confirmation: Bloom (1970); the same
-  tiering used by storage engines (RocksDB/LevelDB Bloom filters) and
-  by Option 2's dedupe design in this submission.
-- Atomic insert-if-absent as the race arbiter: UNIQUE constraints /
-  conditional writes are the standard database answer to
-  check-then-insert races (the check-then-act anti-pattern is exactly
-  what this design avoids).
-- Consistent hashing for shard routing: Karger et al. (1997), standard
-  in Dynamo/Cassandra-style stores.
-- NFKC + casefold identity normalisation: Unicode standard practice
-  for caseless matching.
+## 8. Honest limits
 
-## 8. What I would build first (MVP order)
+- Python's `idna` codec is IDNA-2003 (`ß` → `ss`); production should
+  use UTS-46 non-transitional processing so `straße.de` and
+  `strasse.de` are not merged.
+- ASCII-only email local parts (no SMTPUTF8); quoted-string locals
+  rejected. A stated policy, not full RFC 5321.
+- The prototype is one process: per-shard locks model, but do not
+  prove, distributed atomicity — the real UNIQUE constraint does.
+- Rate limiting, CAPTCHA, per-account reservation caps and auth are
+  upstream responsibilities, specified here but not implemented here.
+- No rename/transfer flow; a rename is claim-new + release-old with
+  cooldown, and needs product rules for redirects.
+- Casefold equivalences merge some non-ASCII forms into ASCII
+  (`ß`→`ss`, `ſ`→`s`, full-width→ASCII) in usernames and email
+  local parts. That is standard caseless matching, stated here so
+  it is a policy decision, not a surprise.
+- The prototype's exact store grows with the number of claims in
+  RAM (production: rows in the sharded store). Reservations and
+  tombstones are count-capped per shard in-process; at the
+  tombstone cap the earliest-expiring cooldown is evicted, so a
+  flood of claim/release cycles trades the oldest deletion
+  protection for bounded memory. Expired reservations/tombstones
+  are purged lazily, on rebuild, and via `purge_expired()`.
+- Reservation tokens are bearer tokens: minimum length and hashed
+  storage are enforced, but entropy is the caller's job (generate
+  them with a CSPRNG). Owner ids are compared exactly — the auth
+  layer must supply one canonical id per principal.
 
-1. Normalisation + atomic claim on a UNIQUE index (correctness first,
-   no Bloom yet — exact lookups everywhere).
-2. Sharding by key hash when one node's exact store is the bottleneck.
+## 9. MVP order
+
+1. Normalisation + atomic claim on a UNIQUE index (correctness first).
+2. Sharding by key hash when one exact store is the bottleneck.
 3. Bloom tier per shard when check traffic makes exact lookups costly.
 4. Reservations, enumeration rate limits, rebuild tooling.
+
+### Proven patterns
+Bloom + exact confirmation (Bloom 1970; RocksDB/LevelDB tiering);
+atomic insert-if-absent vs check-then-act races; consistent hashing
+(Karger et al. 1997; Dynamo/Cassandra); NFKC + casefold caseless
+matching; double hashing (Kirsch–Mitzenmacher 2006).
